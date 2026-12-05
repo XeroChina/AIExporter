@@ -179,7 +179,8 @@ function decodeBase64(value: string): Uint8Array<ArrayBuffer> {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (
     message.type !== "OFFSCREEN_CREATE_BLOB_URL" &&
-    message.type !== "OFFSCREEN_REVOKE_BLOB_URL"
+    message.type !== "OFFSCREEN_REVOKE_BLOB_URL" &&
+    message.type !== "OFFSCREEN_ANCHOR_DOWNLOAD"
   ) {
     return false;
   }
@@ -202,8 +203,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const blob = new Blob([decodeBase64(String(message.content ?? ""))], {
       type: String(message.mimeType ?? ""),
     });
+    const url = URL.createObjectURL(blob);
 
-    sendResponse({ success: true, url: URL.createObjectURL(blob) });
+    if (message.type === "OFFSCREEN_ANCHOR_DOWNLOAD") {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = String(message.filename ?? "chat-export");
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+
+      sendResponse({ success: true, handled: true });
+
+      return false;
+    }
+
+    sendResponse({ success: true, url });
   } catch (error) {
     devError("AI Exporter: offscreen blob URL failed", error);
 

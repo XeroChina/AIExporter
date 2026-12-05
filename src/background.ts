@@ -151,45 +151,12 @@ function isOwnExtensionSender(sender: chrome.runtime.MessageSender): boolean {
 const trackedDownloadIds = new Set<number>();
 const pendingObjectUrls = new Map<number, string>();
 const pendingDownloadTabIds = new Map<number, number>();
-const pendingFilenames = new Map<
-  number,
-  { filename: string; conflictAction: "uniquify" | "overwrite" }
->();
-const pendingUrlFilenames = new Map<
-  string,
-  { filename: string; conflictAction: "uniquify" | "overwrite" }
->();
-
-/*
- * Chromium can ignore the `filename` option on `blob:` URLs (especially
- * when another download manager extension listens to downloads or when
- * the blob comes from an offscreen document), falling back to the blob
- * URL's UUID (e.g. `c9cdee75-....docx`). Suggesting our intended name
- * in onDeterminingFilename forces Chrome/Edge to honor it.
- */
-chrome.downloads.onDeterminingFilename?.addListener((item, suggest) => {
-  const pending =
-    pendingFilenames.get(item.id) ?? pendingUrlFilenames.get(item.url);
-
-  if (!pending) {
-    return;
-  }
-
-  pendingUrlFilenames.delete(item.url);
-  suggest({
-    filename: pending.filename,
-    conflictAction:
-      pending.conflictAction as chrome.downloads.FilenameConflictAction,
-  });
-});
 
 function revokePendingObjectUrl(downloadId: number): void {
-  pendingFilenames.delete(downloadId);
   const url = pendingObjectUrls.get(downloadId);
 
   if (url !== undefined) {
     pendingObjectUrls.delete(downloadId);
-    pendingUrlFilenames.delete(url);
     revokeDownloadUrl(url);
   }
 }
@@ -388,21 +355,48 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     let objectUrl: string | undefined;
 
     try {
+      /*
+       * In Chrome/Edge MV3 when saveAs is false, triggering a native
+       * <a download="filename"> click inside the offscreen document
+       * avoids chrome.downloads.download({ filename }) conflicts with
+       * third-party download manager extensions (such as FluxDown)
+       * that also hook chrome.downloads.onDeterminingFilename, while
+       * preserving the exact filename instead of a blob UUID.
+       */
+      if (!canCreateObjectUrls() && !message.saveAs) {
+        await setupOffscreenDocument();
+
+        const anchorResponse = await chrome.runtime
+          .sendMessage({
+            type: "OFFSCREEN_ANCHOR_DOWNLOAD",
+            content: message.content,
+            mimeType: message.mimeType,
+            filename: message.filename,
+          })
+          .catch(() => undefined);
+
+        if (anchorResponse?.success && anchorResponse.handled) {
+          if (typeof message.tabId === "number") {
+            chrome.tabs
+              .sendMessage(message.tabId, { type: "SHOW_EXPORT_SUCCESS" })
+              .catch(() => undefined);
+          }
+
+          sendResponse({ success: true, data: { downloadId: 0 } });
+          return;
+        }
+      }
+
       objectUrl = await createDownloadUrl(message.content, message.mimeType);
 
       const url = objectUrl;
-      let resolvedFilename = message.filename;
-      const download = (filename: string): Promise<number> => {
-        resolvedFilename = filename;
-        pendingUrlFilenames.set(url, { filename, conflictAction: "uniquify" });
-
-        return chrome.downloads.download({
+      const download = (filename: string): Promise<number> =>
+        chrome.downloads.download({
           url,
           filename,
           conflictAction: "uniquify",
           saveAs: message.saveAs,
         });
-      };
 
       /*
        * A browser that still turns the name down ("Invalid
@@ -427,10 +421,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       trackedDownloadIds.add(downloadId);
       pendingObjectUrls.set(downloadId, objectUrl);
-      pendingFilenames.set(downloadId, {
-        filename: resolvedFilename,
-        conflictAction: "uniquify",
-      });
 
       if (typeof message.tabId === "number") {
         pendingDownloadTabIds.set(downloadId, message.tabId);
@@ -439,7 +429,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       sendResponse({ success: true, data: { downloadId } });
     } catch (error) {
       if (objectUrl) {
-        pendingUrlFilenames.delete(objectUrl);
         revokeDownloadUrl(objectUrl);
       }
 
@@ -1860,11 +1849,6 @@ async function saveBackupDownload(file: BackupFile): Promise<void> {
       );
 
   try {
-    pendingUrlFilenames.set(url, {
-      filename: file.path,
-      conflictAction: "overwrite",
-    });
-
     const id = await chrome.downloads.download({
       url,
       filename: file.path,
@@ -1872,19 +1856,12 @@ async function saveBackupDownload(file: BackupFile): Promise<void> {
       saveAs: false,
     });
 
-    pendingFilenames.set(id, {
-      filename: file.path,
-      conflictAction: "overwrite",
-    });
-
     try {
       await downloadFinished(id);
     } finally {
-      pendingFilenames.delete(id);
       void chrome.downloads.erase({ id }).catch(() => undefined);
     }
   } finally {
-    pendingUrlFilenames.delete(url);
     revokeDownloadUrl(url);
   }
 }
